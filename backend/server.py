@@ -26,7 +26,15 @@ load_dotenv(ROOT_DIR / '.env')
 UPLOADS_DIR = ROOT_DIR / 'uploads'
 UPLOADS_DIR.mkdir(exist_ok=True)
 
-EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+ANTHROPIC_API_KEY = os.environ.get('ANTHROPIC_API_KEY', '')
+GEMINI_API_KEY    = os.environ.get('GEMINI_API_KEY', '')
+OPENAI_API_KEY    = os.environ.get('OPENAI_API_KEY', '')
+GROQ_API_KEY      = os.environ.get('GROQ_API_KEY', '')
+
+# Round-robin provider rotation — incremented on every llm_json_call so each
+# consecutive chunk starts from a different provider, spreading TPM/RPM load
+# evenly across all 4 APIs instead of hammering Claude on every call.
+_provider_index: int = 0
 
 # MongoDB
 mongo_url = os.environ['MONGO_URL']
@@ -95,7 +103,7 @@ CODE_EXTS = {'.py', '.js', '.jsx', '.ts', '.tsx', '.java', '.go', '.rb', '.php',
              '.xml', '.env', '.dockerfile', '.tf'}
 IGNORE_DIRS = {'.git', 'node_modules', 'dist', 'build', '__pycache__', '.next',
                '.venv', 'venv', 'target', '.idea', '.vscode', 'coverage'}
-MAX_FILE_BYTES = 200_000
+MAX_FILE_BYTES = 100_000
 MAX_TOTAL_BYTES = 800_000
 
 
@@ -193,24 +201,192 @@ def extract_json(text: str) -> Any:
 
 
 async def llm_json_call(system: str, prompt: str, session_id: str, max_tokens: int = 16000) -> Any:
-    if not EMERGENT_LLM_KEY:
-        raise RuntimeError("EMERGENT_LLM_KEY missing from .env")
-    try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
-        chat = LlmChat(
-            api_key=EMERGENT_LLM_KEY,
-            session_id=session_id,
-            system_message=system,
-        ).with_model("anthropic", "claude-sonnet-4-6").with_params(max_tokens=max_tokens)
-        msg = UserMessage(text=prompt)
-        resp = await chat.send_message(msg)
-        text = resp if isinstance(resp, str) else str(resp)
-    except ImportError:
-        raise RuntimeError("emergentintegrations package not installed. Run: pip install emergentintegrations")
-    return extract_json(text)
+    """
+    Calls LLM providers using a round-robin rotation so each consecutive call
+    starts from the next provider in the sequence, spreading TPM/RPM load
+    evenly across all 4 APIs:
+
+      Rotation 0 → Claude  → Gemini → OpenAI → Groq
+      Rotation 1 → Gemini  → OpenAI → Groq   → Claude
+      Rotation 2 → OpenAI  → Groq   → Claude  → Gemini
+      Rotation 3 → Groq    → Claude → Gemini  → OpenAI
+      Rotation 4 → Claude  → ...  (repeats)
+
+    If the primary provider for this call fails (rate-limit, error, no key),
+    it automatically falls back through the remaining providers in order.
+    """
+    global _provider_index
+
+    PLACEHOLDER = (
+        '', 'your_anthropic_api_key_here', 'your_gemini_api_key_here',
+        'your_openai_api_key_here', 'your_groq_api_key_here',
+    )
+
+    # Determine this call's starting provider and advance the global counter
+    start_idx = _provider_index % 4
+    _provider_index += 1
+
+    ALL_PROVIDERS = ["claude", "gemini", "openai", "groq"]
+    # Rotate the provider list so we start from start_idx
+    ordered_providers = ALL_PROVIDERS[start_idx:] + ALL_PROVIDERS[:start_idx]
+
+    logger.info(
+        f"[{session_id}] Provider rotation #{_provider_index - 1}: "
+        f"order = {' → '.join(p.capitalize() for p in ordered_providers)}"
+    )
+
+    errors: dict = {}
+
+    for provider in ordered_providers:
+
+        # ── Claude (Anthropic) ───────────────────────────────────────────────
+        if provider == "claude":
+            if ANTHROPIC_API_KEY and ANTHROPIC_API_KEY not in PLACEHOLDER:
+                try:
+                    import anthropic
+                    ac = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+                    def call_claude():
+                        return ac.messages.create(
+                            model="claude-3-5-sonnet-20240620",
+                            max_tokens=min(max_tokens, 8192),
+                            system=system,
+                            messages=[{"role": "user", "content": prompt}],
+                        )
+
+                    response = await asyncio.to_thread(call_claude)
+                    text = response.content[0].text
+                    logger.info(f"[{session_id}] Claude succeeded.")
+                    return extract_json(text)
+                except Exception as e:
+                    errors["Claude"] = str(e)
+                    logger.warning(f"[{session_id}] Claude failed: {e} — trying next provider.")
+            else:
+                errors["Claude"] = "Key not set or is a placeholder"
+                logger.info(f"[{session_id}] Claude skipped (no key). Trying next provider.")
+
+        # ── Gemini (Google) ──────────────────────────────────────────────────
+        elif provider == "gemini":
+            if GEMINI_API_KEY and GEMINI_API_KEY not in PLACEHOLDER:
+                try:
+                    from google import genai
+                    gc = genai.Client(api_key=GEMINI_API_KEY)
+
+                    def call_gemini():
+                        return gc.models.generate_content(
+                            model="gemini-2.0-flash",
+                            contents=f"{system}\n\n{prompt}",
+                        )
+
+                    response = await asyncio.to_thread(call_gemini)
+                    text = response.text
+                    logger.info(f"[{session_id}] Gemini succeeded.")
+                    return extract_json(text)
+                except Exception as e:
+                    errors["Gemini"] = str(e)
+                    logger.warning(f"[{session_id}] Gemini failed: {e} — trying next provider.")
+            else:
+                errors["Gemini"] = "Key not set or is a placeholder"
+                logger.info(f"[{session_id}] Gemini skipped (no key). Trying next provider.")
+
+        # ── OpenAI (GPT-4o) ──────────────────────────────────────────────────
+        elif provider == "openai":
+            if OPENAI_API_KEY and OPENAI_API_KEY not in PLACEHOLDER:
+                try:
+                    from openai import OpenAI
+                    oa = OpenAI(api_key=OPENAI_API_KEY)
+
+                    def call_openai():
+                        return oa.chat.completions.create(
+                            model="gpt-4o",
+                            max_tokens=min(max_tokens, 16_384),
+                            messages=[
+                                {"role": "system", "content": system},
+                                {"role": "user",   "content": prompt},
+                            ],
+                        )
+
+                    response = await asyncio.to_thread(call_openai)
+                    text = response.choices[0].message.content
+                    logger.info(f"[{session_id}] OpenAI succeeded.")
+                    return extract_json(text)
+                except Exception as e:
+                    errors["OpenAI"] = str(e)
+                    logger.warning(f"[{session_id}] OpenAI failed: {e} — trying next provider.")
+            else:
+                errors["OpenAI"] = "Key not set or is a placeholder"
+                logger.info(f"[{session_id}] OpenAI skipped (no key). Trying next provider.")
+
+        # ── Groq (FREE tier — no credit card needed) ─────────────────────────
+        # Get a free key at https://console.groq.com
+        elif provider == "groq":
+            if GROQ_API_KEY and GROQ_API_KEY not in PLACEHOLDER:
+                try:
+                    from openai import OpenAI as _OAI  # Groq is OpenAI-compatible
+                    groq = _OAI(
+                        api_key=GROQ_API_KEY,
+                        base_url="https://api.groq.com/openai/v1",
+                    )
+
+                    def call_groq():
+                        # Groq free tier has a strict 12,000 TPM limit.
+                        # ~12k tokens is approx 48,000 characters.
+                        # We aggressively truncate the prompt just for Groq to prevent 413 errors.
+                        groq_prompt = prompt
+                        if len(groq_prompt) > 40_000:
+                            groq_prompt = groq_prompt[:40_000] + "\n\n... [TRUNCATED FOR GROQ FREE TIER LIMIT] ..."
+
+                        return groq.chat.completions.create(
+                            model="llama-3.3-70b-versatile",
+                            max_tokens=2000,  # Also reduce max output tokens to save TPM
+                            messages=[
+                                {"role": "system", "content": system},
+                                {"role": "user",   "content": groq_prompt},
+                            ],
+                        )
+
+                    response = await asyncio.to_thread(call_groq)
+                    text = response.choices[0].message.content
+                    logger.info(f"[{session_id}] Groq succeeded.")
+                    return extract_json(text)
+                except Exception as e:
+                    errors["Groq"] = str(e)
+                    logger.warning(f"[{session_id}] Groq failed: {e}")
+            else:
+                errors["Groq"] = "Key not set or is a placeholder (free key at https://console.groq.com)"
+                logger.info(f"[{session_id}] Groq skipped (no key).")
+
+    # ── All providers in this rotation failed ─────────────────────────────────
+    summary = " | ".join(f"{p}: {msg}" for p, msg in errors.items())
+    raise RuntimeError(
+        f"All LLM providers failed ({summary}). "
+        "Get a FREE Groq key at https://console.groq.com and add it as "
+        "GROQ_API_KEY in backend/.env, then restart the server."
+    )
 
 
 # ---------- Analysis prompts ----------
+
+SUMMARY_SYSTEM = (
+    "You are a code summarization bot. Your job is to read source code files and output a strict JSON object containing file summaries."
+)
+
+SUMMARY_PROMPT_TMPL = """Analyze the following files. For each file, provide a 2-sentence summary of what it does, and a boolean flag `is_high_risk` set to true ONLY if the file contains authentication, database queries, cryptography, external API calls, or security-sensitive logic.
+
+Output exact JSON schema (a single object containing a list of files):
+{{
+  "files": [
+    {{
+      "path": "file/path",
+      "summary": "2-sentence summary here.",
+      "is_high_risk": true
+    }}
+  ]
+}}
+
+===== FILES =====
+{context}
+"""
 
 ANALYSIS_SYSTEM = (
     "You are SentinelAI, a Principal Security Engineer and Lead QA Architect with 25+ years of experience in "
@@ -232,7 +408,7 @@ ANALYSIS_PROMPT_TMPL = """Analyze the following codebase and produce a JSON obje
       "cwe": "e.g. CWE-89 or empty string",
       "file": "relative path from repo root",
       "line": <integer or null>,
-      "snippet": "the exact vulnerable code (max 240 chars)",
+      "snippet": "the exact vulnerable code (maximum of 10 lines)",
       "description": "what the flaw is and why it is dangerous",
       "impact": "concrete exploit/consequence",
       "fix_recommendation": "specific step-by-step fix with example code"
@@ -459,18 +635,154 @@ async def analyze(scan_id: str):
 
     try:
         files = scan_dir(root)
-        listing = "\n".join(f"- {f['path']} ({f['lines']} lines)" for f in files)
-        context = build_context(files)
-        prompt = ANALYSIS_PROMPT_TMPL.format(listing=listing, context=context)
-        data = await llm_json_call(ANALYSIS_SYSTEM, prompt, session_id=f"analyze-{scan_id}", max_tokens=16000)
+        
+        # --- MAP: Summarization & Triage ---
+        logger.info(f"[{scan_id}] Starting Map phase (Summarization & Triage)...")
+        # Chunk for map phase (batch size ~ 35,000 bytes)
+        map_chunks = []
+        current_map = []
+        current_size = 0
+        for f in files:
+            if current_size + f['size'] > 35_000 and current_map:
+                map_chunks.append(current_map)
+                current_map = [f]
+                current_size = f['size']
+            else:
+                current_map.append(f)
+                current_size += f['size']
+        if current_map:
+            map_chunks.append(current_map)
+            
+        high_risk_files = []
+        arch_summaries = []
+        
+        for i, chunk in enumerate(map_chunks):
+            context = build_context(chunk)
+            prompt = SUMMARY_PROMPT_TMPL.format(context=context)
+            
+            logger.info(f"[{scan_id}] Summarizing chunk {i+1}/{len(map_chunks)} (size: {sum(f['size'] for f in chunk)} bytes)")
+            
+            retry_count = 0
+            max_retries = 3
+            while retry_count < max_retries:
+                try:
+                    data = await llm_json_call(
+                        SUMMARY_SYSTEM, 
+                        prompt, 
+                        session_id=f"{scan_id}-map-c{i+1}", 
+                        max_tokens=4000
+                    )
+                    
+                    if not isinstance(data, dict):
+                        raise ValueError(f"LLM returned a {type(data).__name__} instead of a dict. Retrying with next provider.")
+                        
+                    summaries = data.get("files", [])
+                    for s in summaries:
+                        if s.get("is_high_risk"):
+                            high_risk_files.append(s.get("path"))
+                        arch_summaries.append(s.get("summary", ""))
+                    break
+                except Exception as e:
+                    if "All LLM providers failed" in str(e):
+                        retry_count += 1
+                        if retry_count >= max_retries:
+                            raise RuntimeError(f"Map phase failed on chunk {i+1} after {max_retries} retries.") from e
+                        logger.warning(f"[{scan_id}] All providers rate-limited on chunk {i+1}. Waiting 65s before retry...")
+                        await asyncio.sleep(65)
+                    else:
+                        raise
+                        
+        logger.info(f"[{scan_id}] Map phase done. Identified {len(high_risk_files)} high-risk files out of {len(files)} total files.")
+        
+        # --- REDUCE: Deep Dive QA & Security Audit ---
+        # Filter files to only high-risk ones
+        if not high_risk_files:
+            logger.info(f"[{scan_id}] No high-risk files identified. Falling back to core files for basic analysis.")
+            priority_names = ('server.py', 'app.py', 'main.py', 'index.js', 'app.js', 'package.json')
+            deep_dive_files = [f for f in files if f['path'].split('/')[-1] in priority_names]
+            if not deep_dive_files:
+                deep_dive_files = files[:3]
+        else:
+            # We want to match exactly the 'path' as output by LLM. To be safe, check if any file ends with that path.
+            deep_dive_files = [f for f in files if any(f['path'].endswith(hrp.lstrip('/')) for hrp in high_risk_files)]
+            if not deep_dive_files:
+                deep_dive_files = files[:3]
+            
+        logger.info(f"[{scan_id}] Proceeding to Deep Dive with {len(deep_dive_files)} files.")
+        
+        # Re-chunk for deep dive
+        dd_chunks = []
+        current_dd = []
+        current_size = 0
+        for f in deep_dive_files:
+            if current_size + f['size'] > 35_000 and current_dd:
+                dd_chunks.append(current_dd)
+                current_dd = [f]
+                current_size = f['size']
+            else:
+                current_dd.append(f)
+                current_size += f['size']
+        if current_dd:
+            dd_chunks.append(current_dd)
+            
+        all_vulns = []
+        all_tests = []
+        
+        for i, chunk in enumerate(dd_chunks):
+            listing = "\n".join(f"- {f['path']} ({f['lines']} lines)" for f in chunk)
+            context = build_context(chunk)
+            prompt = ANALYSIS_PROMPT_TMPL.format(listing=listing, context=context)
+            
+            logger.info(f"[{scan_id}] Deep Dive chunk {i+1}/{len(dd_chunks)}...")
 
-        scan.architecture_summary = data.get("architecture_summary", "")
-        raw_vulns = data.get("vulnerabilities", []) or []
-        raw_tests = data.get("test_cases", []) or []
-        scan.vulnerabilities = [Vulnerability(**{k: v for k, v in x.items() if k in Vulnerability.model_fields}) for x in raw_vulns]
-        scan.test_cases = [TestCase(**{k: v for k, v in x.items() if k in TestCase.model_fields}) for x in raw_tests]
+            retry_count = 0
+            while retry_count < max_retries:
+                try:
+                    data = await llm_json_call(
+                        ANALYSIS_SYSTEM, 
+                        prompt, 
+                        session_id=f"{scan_id}-dd-c{i+1}", 
+                        max_tokens=8192
+                    )
+                    
+                    if not isinstance(data, dict):
+                        raise ValueError(f"LLM returned a {type(data).__name__} instead of a dict. Retrying...")
+                        
+                    raw_vulns = data.get("vulnerabilities", []) or []
+                    raw_tests = data.get("test_cases", []) or []
+                    
+                    all_vulns.extend([Vulnerability(**{k: v for k, v in x.items() if k in Vulnerability.model_fields}) for x in raw_vulns])
+                    all_tests.extend([TestCase(**{k: v for k, v in x.items() if k in TestCase.model_fields}) for x in raw_tests])
+                    break
+                except Exception as e:
+                    if "All LLM providers failed" in str(e):
+                        retry_count += 1
+                        if retry_count >= max_retries:
+                            raise RuntimeError(f"Deep Dive failed on chunk {i+1} after {max_retries} retries.") from e
+                        logger.warning(f"[{scan_id}] All providers rate-limited on chunk {i+1}. Waiting 65s before retry...")
+                        await asyncio.sleep(65)
+                    else:
+                        raise
+
+        # Merge results
+        scan.architecture_summary = " ".join(filter(None, arch_summaries))[:1500]  # keep up to 1500 chars of arch summary
+        
+        # Deduplicate vulnerabilities by title and file
+        seen = set()
+        deduped_vulns = []
+        for v in all_vulns:
+            key = f"{v.title}:{v.file}:{v.line}"
+            if key not in seen:
+                seen.add(key)
+                deduped_vulns.append(v)
+                
+        scan.vulnerabilities = deduped_vulns
+        scan.test_cases = all_tests
         scan.status = "completed"
         scan.completed_at = datetime.now(timezone.utc).isoformat()
+        
+        logger.info(f"[{scan_id}] Analysis complete! Found {len(deduped_vulns)} vulns and {len(all_tests)} tests across {len(chunks)} chunks.")
+        
     except Exception as e:
         logger.exception("Analysis failed")
         scan.status = "error"
@@ -512,6 +824,13 @@ async def auto_fix(scan_id: str):
         prompt = FIX_PROMPT_TMPL.format(vulns=vulns_json, files_block=''.join(files_block_parts))
         data = await llm_json_call(FIX_SYSTEM, prompt, session_id=f"fix-{scan_id}", max_tokens=20000)
 
+        # Guard: LLM sometimes returns a bare list instead of the expected
+        # {patched_files, notes} object.
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"LLM returned a {type(data).__name__} instead of a dict "
+                "for the fix response. Check LLM output."
+            )
         patched = data.get("patched_files", []) or []
         pdir = patched_root(scan_id)
         if pdir.exists():
